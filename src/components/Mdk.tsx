@@ -1,71 +1,135 @@
-import React, { useState, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
+import type { ReactElement } from "react";
 import { jwtDecode } from "jwt-decode";
 import {
   deleteCookie,
   getCookie,
-  getUserName,
+  getUserName as fetchUserName,
   setCookie,
   validateToken,
 } from "../helpers";
 import { MdkProps } from "../types";
 
-const Mdk = (props: MdkProps) => {
-  const { appid, onSuccess, onFailure, children } = props;
+type LoginMessage = {
+  action: "pass" | "fail";
+  appid?: string;
+  token?: string;
+};
+
+type MdkComponent = ((props: MdkProps) => ReactElement | null) & {
+  getLoginId: (appid: string) => string | null;
+  getUserName: (appid: string) => Promise<string | null>;
+  logOut: (appid: string) => void;
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+
+const parseLoginMessage = (data: unknown): LoginMessage | null => {
+  if (typeof data !== "string") {
+    return null;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(data);
+    if (!isRecord(parsed) || (parsed.action !== "pass" && parsed.action !== "fail")) {
+      return null;
+    }
+
+    if (parsed.appid !== undefined && typeof parsed.appid !== "string") {
+      return null;
+    }
+
+    if (parsed.token !== undefined && typeof parsed.token !== "string") {
+      return null;
+    }
+
+    return {
+      action: parsed.action,
+      appid: parsed.appid,
+      token: parsed.token,
+    };
+  } catch {
+    return null;
+  }
+};
+
+const isTrustedMessage = (event: MessageEvent): boolean => {
+  if (typeof window === "undefined" || event.source !== window) {
+    return false;
+  }
+
+  return [window.location.origin, "", "null"].includes(event.origin);
+};
+
+const Mdk: MdkComponent = ({ appid, onSuccess, onFailure, children }) => {
   const [isSuccessful, setIsSuccessful] = useState(false);
 
-  // open => handle check login
-  const handleLoginClick = () => {
-    if (typeof window === "undefined") {
+  const handleLoginClick = useCallback(() => {
+    if (typeof window === "undefined" || !window.ReactNativeWebView) {
       return;
     }
 
-    if (window?.ReactNativeWebView) {
-      const message = JSON.stringify({ action: "pass", appid });
-      window.ReactNativeWebView.postMessage(message);
-    }
-  };
+    const message = JSON.stringify({ action: "pass", appid });
+    window.ReactNativeWebView.postMessage(message);
+  }, [appid]);
 
-  // validate token and set cookie to webapp
-  const checkStoredToken = async (message?: { token: string }) => {
-    let storedToken = getCookie(`jwt_${appid}`);
-
-    if (!storedToken && message?.token) {
-      storedToken = message.token;
-    }
-    if (storedToken) {
-      const isValid = await validateToken(storedToken, appid);
-      if (isValid) {
-        setCookie(`jwt_${appid}`, storedToken, 1);
-        setIsSuccessful(true);
-        onSuccess();
-        return;
-      } else {
-        deleteCookie(`jwt_${appid}`);
+  const checkStoredToken = useCallback(
+    async (message?: Pick<LoginMessage, "token">): Promise<boolean> => {
+      const token = message?.token || getCookie(`jwt_${appid}`);
+      if (!token) {
+        setIsSuccessful(false);
+        return false;
       }
-    }
 
-    setIsSuccessful(false);
-  };
+      const isValid = await validateToken(token, appid);
+      if (!isValid) {
+        deleteCookie(`jwt_${appid}`);
+        setIsSuccessful(false);
+        return false;
+      }
 
-  // check response from app to webapp
-  const handleResponse = async (event: MessageEvent) => {
-    const message = JSON.parse(event.data);
-    if (message.action === "pass") {
-      await checkStoredToken(message);
-    } else if (message.action === "fail") {
+      setCookie(`jwt_${appid}`, token, 1);
+      setIsSuccessful(true);
+      onSuccess();
+      return true;
+    },
+    [appid, onSuccess]
+  );
+
+  const handleResponse = useCallback(
+    async (event: MessageEvent) => {
+      if (!isTrustedMessage(event)) {
+        return;
+      }
+
+      const message = parseLoginMessage(event.data);
+      if (!message || (message.appid !== undefined && message.appid !== appid)) {
+        return;
+      }
+
+      if (message.action === "pass") {
+        const isValid = await checkStoredToken(message);
+        if (!isValid) {
+          onFailure();
+        }
+        return;
+      }
+
+      setIsSuccessful(false);
       onFailure();
-    }
-  };
+    },
+    [appid, checkStoredToken, onFailure]
+  );
 
   useEffect(() => {
-    checkStoredToken();
+    void checkStoredToken();
 
     window.addEventListener("message", handleResponse);
-
     return () => {
       window.removeEventListener("message", handleResponse);
     };
-  }, [appid, onSuccess, onFailure]);
+  }, [checkStoredToken, handleResponse]);
 
   if (isSuccessful) {
     return null;
@@ -74,59 +138,42 @@ const Mdk = (props: MdkProps) => {
   return <>{children({ open: handleLoginClick })}</>;
 };
 
-// get login id from interlink app => Mdk.getLoginId()
 Mdk.getLoginId = (appid: string): string | null => {
   const storedToken = getCookie(`jwt_${appid}`);
-  if (!storedToken) return null;
+  if (!storedToken) {
+    return null;
+  }
 
   try {
-    const decoded: { loginId?: string } = jwtDecode(storedToken);
-    return decoded?.loginId || null;
+    const decoded = jwtDecode<{ loginId?: unknown }>(storedToken);
+    return typeof decoded.loginId === "string" ? decoded.loginId : null;
   } catch (error) {
-    console.error("Error decoding token:", error);
+    console.error("Error decoding login token:", error);
     return null;
   }
 };
 
 Mdk.getUserName = async (appid: string): Promise<string | null> => {
   const storedToken = getCookie(`jwt_${appid}`);
-  if (!storedToken) return null;
+  if (!storedToken) {
+    return null;
+  }
 
   try {
-    const decoded: { loginId?: string } = jwtDecode(storedToken);
-
-    if (decoded.loginId) {
-      try {
-        const response = await fetch(
-          `https://interlink-mini-app.interlinklabs.ai/api/tracking/profile/${decoded.loginId}`,
-          {
-            method: "GET",
-            headers: { "Content-Type": "application/json" },
-          }
-        );
-
-        if (!response.ok) {
-          console.error(`lỗi`);
-          return null;
-        }
-
-        const data = await response.json();
-        return data?.data?.username || null;
-      } catch (error) {
-        console.error("Lỗi khi lấy thông tin username:", error);
-        return null;
-      }
-    } else {
+    const decoded = jwtDecode<{ loginId?: unknown }>(storedToken);
+    if (typeof decoded.loginId !== "string") {
       return null;
     }
+
+    return fetchUserName(decoded.loginId);
   } catch (error) {
-    console.error("Lỗi khi giải mã token:", error);
+    console.error("Error decoding login token:", error);
     return null;
   }
 };
 
-// log out => Mdk.logOut()
 Mdk.logOut = (appid: string): void => {
   deleteCookie(`jwt_${appid}`);
 };
+
 export default Mdk;

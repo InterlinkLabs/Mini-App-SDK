@@ -1,9 +1,9 @@
-import resolve from "@rollup/plugin-node-resolve";
 import commonjs from "@rollup/plugin-commonjs";
-import typescript from "rollup-plugin-typescript2";
-import { terser } from "rollup-plugin-terser";
+import { nodeResolve } from "@rollup/plugin-node-resolve";
+import terser from "@rollup/plugin-terser";
+import typescript from "@rollup/plugin-typescript";
 
-module.exports = {
+export default {
   input: "src/index.ts",
   output: [
     {
@@ -16,11 +16,16 @@ module.exports = {
     },
   ],
   plugins: [
-    resolve(),
-    commonjs(),
     typescript({
-      useTsconfigDeclarationDir: true,
+      declaration: true,
+      declarationDir: "dist",
+      outputToFilesystem: true,
+      sourceMap: false,
     }),
+    nodeResolve({
+      extensions: [".mjs", ".js", ".json", ".ts", ".tsx"],
+    }),
+    commonjs(),
     terser(),
   ],
   external: ["react", "react-dom"],
